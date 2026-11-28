@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 BACKUP_MAX_AGE = timedelta(days=7)
 
 # Usuários de teste dos botões da ADM: nunca voltam.
-TEST_REGISTRATIONS = {"APFIDTESTE", "APVALTESTE"}
+TEST_REGISTRATIONS = {"APFIDTESTE", "APVALTESTE", "APCADTESTE"}
 
 _lock = threading.Lock()
 _state: dict[str, Any] = {"running": False}

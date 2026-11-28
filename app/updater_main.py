@@ -331,6 +331,11 @@ def run(plan: Plan, *, health: Callable[..., bool] = health_ok) -> bool:
     backup_dir.mkdir(parents=True, exist_ok=True)
     saved = backup_database(plan.install_dir, backup_dir)
     log(f"Banco guardado em {backup_dir} ({', '.join(saved) or 'sem banco'})")
+    # O botão "Voltar para a versão anterior" lê daqui qual versão está guardada.
+    (backup_dir / "versao.json").write_text(
+        json.dumps({"from_version": plan.from_version, "to_version": plan.to_version}),
+        encoding="utf-8",
+    )
 
     swap = Swap(plan.install_dir, plan.staging_dir, backup_dir)
     process: Optional[subprocess.Popen] = None

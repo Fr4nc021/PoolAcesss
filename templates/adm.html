@@ -468,6 +468,17 @@
         <div class="config-actions">
           <button type="button" class="btn" id="btn-facial-reset">Refazer faciais do zero</button>
         </div>
+        <h4>Testar cadastro no facial</h4>
+        <p class="hint">
+          Cadastra um usuário de teste nos faciais do mesmo jeito que o balcão, renova e apaga, marcando o tempo
+          de cada passo. Antes e depois confere o rosto de todos os outros sócios. Use a foto do rosto de quem está
+          testando. Rode antes de abrir o atendimento, sem ninguém cadastrando. Leva 1 a 3 minutos.
+        </p>
+        <div class="config-actions">
+          <input type="file" id="registration-check-photo" accept="image/*">
+          <button type="button" class="btn btn-secondary" id="btn-registration-check">Testar cadastro</button>
+        </div>
+        <div id="registration-check" class="sync-test" hidden aria-live="polite"></div>
         <div id="facial-reset" class="sync-test face-audit" hidden aria-live="polite">
           <p id="facial-reset-status"></p>
           <div id="facial-reset-result"></div>
@@ -542,6 +553,18 @@
         </div>
         <p class="hint">O teste usa o que está salvo. Salve antes de testar um valor novo.</p>
         <div id="sync-test" class="sync-test" hidden aria-live="polite"></div>
+      </fieldset>
+
+      <fieldset class="config-card">
+        <legend>Versão do programa</legend>
+        <p class="hint">
+          Esta é a versão {{ app_version }}. Se ela der problema, volte para a anterior. Os sócios, exames e fotos
+          ficam como estão, inclusive os cadastros feitos nesta versão. O programa fecha e abre sozinho.
+        </p>
+        <div class="config-actions">
+          <button type="button" class="btn" id="btn-rollback" disabled>Voltar para a versão anterior</button>
+        </div>
+        <div id="rollback-info" class="sync-test" hidden aria-live="polite"></div>
       </fieldset>
 
       <div class="config-save">
@@ -1147,6 +1170,100 @@
       button.disabled = false;
       button.textContent = label;
     }
+  }
+
+  const checkButton = document.getElementById("btn-registration-check");
+  if (checkButton) {
+    const checkPhoto = document.getElementById("registration-check-photo");
+
+    function renderCheck(state) {
+      const lines = (state.steps || []).map((step) => {
+        const css = step.ok === null || step.ok === undefined ? "is-wait" : step.ok ? "is-ok" : "is-bad";
+        let text = step.label;
+        if (step.seconds !== null && step.seconds !== undefined) text += ` — ${step.seconds} s`;
+        if (step.ok === null || step.ok === undefined) text += " …";
+        if (step.detail) text += `: ${step.detail}`;
+        return [css, text];
+      });
+      (state.changed || []).forEach((text) => lines.push(["is-bad", `Refazer pelo botão Foto: ${text}`]));
+      if (state.running) {
+        lines.unshift(["is-wait", "Testando… não cadastre ninguém agora."]);
+      } else if (state.ok) {
+        lines.push(["is-ok", "Tudo certo: cadastro, renovação e exclusão funcionaram e nenhum outro rosto mudou."]);
+      } else if (state.finished_at) {
+        lines.push(["is-bad", "Algum passo falhou. Veja acima. O usuário de teste foi apagado dos faciais."]);
+      }
+      resultBox("registration-check", lines.length ? lines : [["is-wait", "Começando…"]]);
+    }
+
+    async function pollCheck() {
+      try {
+        const response = await fetch("/adm/testar-cadastro", { headers: { Accept: "application/json" } });
+        const state = await response.json();
+        renderCheck(state);
+        checkButton.disabled = !!state.running;
+        if (state.running) setTimeout(pollCheck, 1500);
+      } catch (err) {
+        setTimeout(pollCheck, 3000);
+      }
+    }
+
+    checkButton.addEventListener("click", async () => {
+      const file = checkPhoto.files && checkPhoto.files[0];
+      if (!file) {
+        resultBox("registration-check", [["is-bad", "Escolha antes a foto do rosto de quem está testando."]]);
+        return;
+      }
+      checkButton.disabled = true;
+      try {
+        const body = new FormData();
+        body.append("photo", file);
+        const response = await fetch("/adm/testar-cadastro", {
+          method: "POST",
+          headers: { Accept: "application/json", "X-Acesso-Local": "1" },
+          body,
+        });
+        const data = await response.json();
+        if (!data.ok) throw new Error(data.error || "Não foi possível começar.");
+        pollCheck();
+      } catch (err) {
+        checkButton.disabled = false;
+        resultBox("registration-check", [["is-bad", err.message || String(err)]]);
+      }
+    });
+
+    fetch("/adm/testar-cadastro", { headers: { Accept: "application/json" } })
+      .then((response) => response.json())
+      .then((state) => { if (state.running || state.finished_at) pollCheck(); })
+      .catch(() => {});
+  }
+
+  const rollbackButton = document.getElementById("btn-rollback");
+  if (rollbackButton) {
+    let rollbackVersion = null;
+    fetch("/atualizacao/voltar", { headers: { Accept: "application/json", "X-Acesso-Local": "1" } })
+      .then((response) => response.json())
+      .then((info) => {
+        rollbackVersion = info.available ? info.version : null;
+        rollbackButton.disabled = !rollbackVersion;
+        if (rollbackVersion) rollbackButton.textContent = `Voltar para a versão ${rollbackVersion}`;
+        resultBox("rollback-info", [[rollbackVersion ? "is-ok" : "is-wait",
+          rollbackVersion ? `A versão ${rollbackVersion} está guardada neste PC.` : (info.reason || info.error || "Sem versão anterior.")]]);
+      })
+      .catch(() => {});
+
+    rollbackButton.addEventListener("click", async () => {
+      if (!rollbackVersion) return;
+      if (!window.confirm(
+        `Voltar para a versão ${rollbackVersion}? O programa fecha e abre sozinho em até 2 minutos. Sócios, exames e fotos não mudam.`
+      )) return;
+      rollbackButton.disabled = true;
+      const data = await postLocal("/atualizacao/voltar");
+      resultBox("rollback-info", data.ok
+        ? [["is-wait", data.message]]
+        : [["is-bad", data.error || "Não foi possível voltar."]]);
+      if (!data.ok) rollbackButton.disabled = false;
+    });
   }
 
   if (configForm) {

@@ -27,6 +27,7 @@ from app.update_core import (
     Manifest,
     MAX_MANIFEST_BYTES,
     MAX_SIGNATURE_BYTES,
+    PROTECTED_NAMES,
     SIGNATURE_NAME,
     UPDATER_EXE,
     UpdateError,
@@ -250,41 +251,7 @@ def install() -> None:
         _installing = True
     try:
         check_staged_files(staging, manifest)
-        runner_dir = UPDATE_DIR / "runner"
-        shutil.rmtree(runner_dir, ignore_errors=True)
-        runner_dir.mkdir(parents=True)
-        source = staging / UPDATER_EXE
-        if not source.is_file():
-            source = RUNTIME_DIR / UPDATER_EXE
-        if not source.is_file():
-            raise UpdateError("Atualizador não encontrado no pacote.")
-        runner = runner_dir / UPDATER_EXE
-        shutil.copy2(source, runner)
-
-        plan = {
-            "install_dir": str(RUNTIME_DIR),
-            "staging_dir": str(staging),
-            "backup_root": str(UPDATE_DIR / "backup"),
-            "result_file": str(RESULT_FILE),
-            "log_file": str(UPDATE_DIR / "atualizador.log"),
-            "app_exe": "AcessoPiscinas.exe",
-            "pid": os.getpid(),
-            "port": PORT,
-            "from_version": VERSION,
-            "to_version": _state.get("available"),
-        }
-        plan_path = UPDATE_DIR / "plano.json"
-        plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-
-        flags = 0
-        if os.name == "nt":
-            flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen(
-            [str(runner), "--plan", str(plan_path)],
-            cwd=str(runner_dir),
-            creationflags=flags,
-            close_fds=True,
-        )
+        _launch_updater(staging, str(_state.get("available")))
     except Exception:
         with _lock:
             _installing = False
@@ -292,6 +259,128 @@ def install() -> None:
     _set("installing", "Instalando. O programa volta sozinho em instantes.")
     logger.info("Atualizador iniciado; fechando o programa")
     threading.Thread(target=_close_for_update, daemon=True).start()
+
+
+def _launch_updater(staging: Path, to_version: str) -> None:
+    """Copia o atualizador para fora da pasta do programa e chama ele com o plano da troca."""
+    runner_dir = UPDATE_DIR / "runner"
+    shutil.rmtree(runner_dir, ignore_errors=True)
+    runner_dir.mkdir(parents=True)
+    source = staging / UPDATER_EXE
+    if not source.is_file():
+        source = RUNTIME_DIR / UPDATER_EXE
+    if not source.is_file():
+        raise UpdateError("Atualizador não encontrado no pacote.")
+    runner = runner_dir / UPDATER_EXE
+    shutil.copy2(source, runner)
+
+    plan = {
+        "install_dir": str(RUNTIME_DIR),
+        "staging_dir": str(staging),
+        "backup_root": str(UPDATE_DIR / "backup"),
+        "result_file": str(RESULT_FILE),
+        "log_file": str(UPDATE_DIR / "atualizador.log"),
+        "app_exe": "AcessoPiscinas.exe",
+        "pid": os.getpid(),
+        "port": PORT,
+        "from_version": VERSION,
+        "to_version": to_version,
+    }
+    plan_path = UPDATE_DIR / "plano.json"
+    plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    flags = 0
+    if os.name == "nt":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+    subprocess.Popen(
+        [str(runner), "--plan", str(plan_path)],
+        cwd=str(runner_dir),
+        creationflags=flags,
+        close_fds=True,
+    )
+
+
+def _previous_backup() -> Optional[tuple[Path, str]]:
+    """Cópia guardada na atualização que trouxe esta versão: (pasta, versão anterior)."""
+    root = UPDATE_DIR / "backup"
+    if not root.is_dir():
+        return None
+    for folder in sorted((item for item in root.iterdir() if item.is_dir()), reverse=True):
+        try:
+            info = json.loads((folder / "versao.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(info, dict)
+            and info.get("to_version") == VERSION
+            and info.get("from_version")
+            and (folder / "app").is_dir()
+        ):
+            return folder, str(info["from_version"])
+    return None
+
+
+def rollback_info() -> dict[str, object]:
+    """Se dá para voltar para a versão anterior, e qual é."""
+    reason = enabled_reason()
+    if reason:
+        return {"available": False, "version": None, "reason": reason}
+    found = _previous_backup()
+    if found is None:
+        return {
+            "available": False,
+            "version": None,
+            "reason": "Nenhuma versão anterior guardada neste PC (só existe depois de uma atualização).",
+        }
+    return {"available": True, "version": found[1], "reason": ""}
+
+
+def _ignore_protected(folder: str, names: list[str]) -> set[str]:
+    if Path(folder).resolve() != RUNTIME_DIR.resolve():
+        return set()
+    return {name for name in names if name.lower() in PROTECTED_NAMES or name.lower().endswith(".db")}
+
+
+def rollback() -> str:
+    """Volta para a versão guardada na última atualização. O banco e as fotos não mudam.
+
+    Monta a versão anterior inteira (programa atual + arquivos antigos guardados
+    por cima) e usa a mesma troca da atualização: se a versão anterior não
+    abrir, o atualizador desfaz e esta volta.
+    """
+    global _installing
+    found = _previous_backup()
+    reason = enabled_reason()
+    if reason:
+        raise UpdateError(reason)
+    if found is None:
+        raise UpdateError("Nenhuma versão anterior guardada neste PC.")
+    backup, version = found
+    with _lock:
+        if _installing:
+            raise UpdateError("Uma instalação já começou.")
+        if _busy > 0:
+            raise UpdateError("Há um cadastro em andamento. Termine e clique de novo.")
+        _installing = True
+    try:
+        staging = UPDATE_DIR / "staging" / f"voltar-{version}"
+        shutil.rmtree(staging, ignore_errors=True)
+        shutil.copytree(RUNTIME_DIR, staging, ignore=_ignore_protected)
+        old_files = backup / "app"
+        for path in old_files.rglob("*"):
+            if path.is_file():
+                target = staging / path.relative_to(old_files)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+        _launch_updater(staging, version)
+    except Exception:
+        with _lock:
+            _installing = False
+        raise
+    _set("installing", f"Voltando para a versão {version}. O programa volta sozinho em instantes.")
+    logger.info("Voltando para a versão %s; fechando o programa", version)
+    threading.Thread(target=_close_for_update, daemon=True).start()
+    return version
 
 
 def _close_for_update() -> None:
