@@ -13,6 +13,12 @@ Os PCs do clube procuram versão nova no GitHub Releases de `Fr4nc021/PoolAcesss
 
 O resultado aparece no rodapé da tela. O registro detalhado fica em `_update\atualizador.log`.
 
+## Voltar para a versão anterior
+
+Em **ADM > Configurações > Versão do programa**, no próprio PC, o botão **Voltar para a versão X** desfaz a última atualização mesmo quando a versão nova abriu. O atualizador anota em `_update\backup\<data>\versao.json` qual versão ficou guardada. O botão monta a versão anterior inteira (programa atual com os arquivos antigos por cima) e usa a mesma troca da atualização: se a versão anterior não abrir, a atual volta. O banco, as fotos, o `.env` e o `env.txt` não são trocados, então os cadastros feitos na versão nova continuam.
+
+O botão só existe depois de uma atualização feita por uma versão que já tem ele (1.0.20 em diante). Depois de voltar, a versão nova aparece de novo como disponível; é só não instalar.
+
 ## Configurar a chave (uma vez)
 
 No seu PC, fora da pasta do projeto:

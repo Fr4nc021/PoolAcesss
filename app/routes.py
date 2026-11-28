@@ -1102,6 +1102,55 @@ def atualizacao_instalar():
     return jsonify({"ok": True, "message": "Instalando. O programa volta sozinho em instantes."})
 
 
+@bp.get("/atualizacao/voltar")
+def atualizacao_voltar_estado():
+    if not _local_admin_request():
+        return jsonify({"ok": False, "error": "Só pelo próprio PC."}), 403
+    return jsonify({"ok": True, **updater.rollback_info()})
+
+
+@bp.post("/atualizacao/voltar")
+def atualizacao_voltar():
+    """Volta para a versão guardada na última atualização. Banco e fotos ficam como estão."""
+    if not _local_admin_request():
+        return jsonify({"ok": False, "error": "Só pelo próprio PC."}), 403
+    try:
+        version = updater.rollback()
+    except UpdateError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 409
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Falha ao voltar para a versão anterior")
+        return jsonify({"ok": False, "error": f"Não foi possível voltar: {exc}"}), 500
+    return jsonify({"ok": True, "message": f"Voltando para a versão {version}. O programa volta sozinho em instantes."})
+
+
+@bp.post("/adm/testar-cadastro")
+def adm_testar_cadastro():
+    """Cadastra, renova e apaga um usuário de teste nos faciais, com a foto enviada. Só pelo próprio PC."""
+    if not _local_admin_request():
+        return jsonify({"ok": False, "error": "Rode no PC onde o programa está aberto."}), 403
+    from app import registration_check
+
+    photo = request.files.get("photo")
+    if not photo or not photo.filename or not _allowed_file(photo.filename):
+        return jsonify({"ok": False, "error": "Escolha uma foto do rosto de quem está testando (JPG ou PNG)."}), 400
+    try:
+        photo_path = _save_upload(photo, "teste_cadastro")
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "error": f"Não foi possível usar a foto: {exc}"}), 400
+    ok, message = registration_check.start(photo_path)
+    if not ok:
+        photo_path.unlink(missing_ok=True)
+    return jsonify({"ok": ok, "message": message, "error": None if ok else message}), (202 if ok else 409)
+
+
+@bp.get("/adm/testar-cadastro")
+def adm_testar_cadastro_status():
+    from app import registration_check
+
+    return jsonify({"ok": True, **registration_check.status()})
+
+
 @bp.get("/saude")
 def saude():
     if request.args.get("rapido"):

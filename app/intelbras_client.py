@@ -38,6 +38,9 @@ FACE_CONFIRM_RETRIES = 8
 FACE_CONFIRM_DELAY = 1.5
 # Pelo painel o facial leva uns 20 s para gerar o modelo do rosto.
 PANEL_CONFIRM_RETRIES = 20
+# Logo depois do envio o export às vezes mostra o rosto novo no FaceID de
+# outro e, segundos depois, no dele. Só é conflito se aparecer de novo.
+CONFLICT_RECHECK_DELAY = 3.0
 FACE_MIN_SIDE = 250
 FACE_MAX_SIDE = 800
 FACE_MIN_BYTES = 1000
@@ -215,7 +218,15 @@ class IntelbrasClient:
         return self._face_state(registration)[0]
 
     def _face_state(self, registration: str) -> tuple[FaceSignature, list[str]]:
-        """Modelo do rosto da matrícula e os nomes de quem mais está no FaceID dela.
+        signature, shared, _registrations, _folders = self._face_reading(registration)
+        return signature, shared
+
+    def _face_reading(
+        self, registration: str
+    ) -> tuple[FaceSignature, list[str], list[str], dict[str, str]]:
+        """Modelo do rosto da matrícula, os nomes e as matrículas de quem mais está no FaceID dela.
+
+        O último item é o modelo de cada pasta faceIDs/<FaceID>-<nome>/ desse FaceID.
 
         O facial só reconhece quem tem a pasta faceIDs/<FaceID>-<nome>/ no
         export. Ter FaceID ou a foto em RegFaceMeun não basta: a foto fica lá
@@ -228,7 +239,7 @@ class IntelbrasClient:
             with tarfile.open(fileobj=BytesIO(raw), mode="r:gz") as archive:
                 xml_member = archive.extractfile("faceIDs/userdata.xml")
                 if xml_member is None:
-                    return None, []
+                    return None, [], [], {}
                 root = ET.fromstring(xml_member.read())
                 keys = root.findall("Key")
                 face_id = next(
@@ -240,17 +251,22 @@ class IntelbrasClient:
                     "",
                 )
                 if not face_id:
-                    return (), []
-                shared = [
-                    str(key.get("Name") or key.get("UserID") or "")
+                    return (), [], [], {}
+                others = [
+                    key
                     for key in keys
                     if _clean_face_id(key.get("FaceID")) == face_id
                     and str(key.get("UserID")) != str(registration)
                 ]
+                shared = [str(key.get("Name") or key.get("UserID") or "") for key in others]
+                registrations = [str(key.get("UserID") or "") for key in others]
                 # O mtime no export é a hora do export e as partes têm tamanho fixo:
                 # só o conteúdo diz se o modelo mudou.
                 prefix = f"faceIDs/{face_id}-"
                 digest = hashlib.sha256()
+                # Modelo de cada pasta faceIDs/<FaceID>-<nome>/ em separado: com
+                # FaceID repetido há uma pasta por nome no mesmo FaceID.
+                per_folder: dict[str, Any] = {}
                 found = False
                 for item in sorted(archive.getmembers(), key=lambda entry: entry.name):
                     if not (item.isfile() and item.size > 0 and item.name.startswith(prefix)):
@@ -258,12 +274,15 @@ class IntelbrasClient:
                     fileobj = archive.extractfile(item)
                     if fileobj is None:
                         continue
-                    digest.update(fileobj.read())
+                    data = fileobj.read()
+                    digest.update(data)
+                    per_folder.setdefault(item.name.split("/")[1], hashlib.sha256()).update(data)
                     found = True
         except (httpx.HTTPError, tarfile.TarError, ET.ParseError, OSError, EOFError) as exc:
             logger.warning("Não foi possível ler o export do facial %s: %s", self.base_url, exc)
-            return None, []
-        return ((face_id, digest.hexdigest()) if found else ()), shared
+            return None, [], [], {}
+        folders = {name: value.hexdigest() for name, value in per_folder.items()}
+        return ((face_id, digest.hexdigest()) if found else ()), shared, registrations, folders
 
     def _face_confirmed(
         self,
@@ -276,22 +295,112 @@ class IntelbrasClient:
         """Confirma que o facial gerou um modelo novo do rosto para a matrícula.
 
         Um modelo novo num FaceID de outro usuário não vale: levanta FaceIDConflict.
+        Logo depois do envio, o export às vezes mostra o rosto novo no FaceID
+        de outro e, segundos depois, no dele. Por isso uma leitura assim só vira
+        FaceIDConflict se o conflito aparecer de novo. Se ele sumir, o rosto só
+        é aceito depois de conferir que quem dividia o FaceID continua com o
+        rosto e a foto dele (_confirm_others_intact).
         """
+        seen: Optional[tuple[list[str], list[str], dict[str, str]]] = None
         for attempt in range(retries):
             user = self.find_user_by_registration(registration)
             if user and _face_assigned(user):
-                signature, shared = self._face_state(registration)
+                who = name or str(user.get("Name") or "")
+                signature, shared, registrations, folders = self._face_reading(registration)
                 if signature is None:
                     # Sem export não dá para ver o modelo: só vale o FaceStatus do facial.
-                    if user.get("FaceStatus") in (1, "1", True):
+                    # Depois de um conflito visto, o FaceStatus não basta.
+                    if seen is None and user.get("FaceStatus") in (1, "1", True):
                         return True
                 elif signature and signature != previous:
                     if shared:
-                        self._raise_conflict(registration, name or str(user.get("Name") or ""), shared)
+                        if seen is not None or attempt + 1 >= retries:
+                            self._raise_conflict(registration, who, shared, registrations)
+                        logger.warning(
+                            "Rosto de %s (reg=%s) apareceu no FaceID de %s em %s; relendo antes de acusar conflito",
+                            who,
+                            registration,
+                            ", ".join(shared),
+                            self.base_url,
+                        )
+                        # Modelo de cada pasta do FaceID do outro: não pode mudar até a releitura.
+                        seen = (shared, registrations, folders)
+                        time.sleep(CONFLICT_RECHECK_DELAY)
+                        continue
+                    if seen is not None:
+                        self._confirm_others_intact(registration, who, *seen)
                     return True
             if attempt + 1 < retries:
                 time.sleep(FACE_CONFIRM_DELAY)
+        if seen is not None:
+            self._raise_conflict(registration, name, seen[0], seen[1])
         return False
+
+    def _confirm_others_intact(
+        self,
+        registration: str,
+        name: str,
+        shared: list[str],
+        registrations: list[str],
+        conflict_folders: dict[str, str],
+    ) -> None:
+        """Depois de um conflito que sumiu, confere que os outros ficaram com o rosto deles.
+
+        Cada um que dividia o FaceID precisa estar no facial com modelo, num
+        FaceID só dele, com o mesmo modelo de rosto da leitura do conflito
+        (o facial não mexeu nele) e com a foto do facial parecida com a foto
+        salva neste PC. Qualquer dúvida (sem export, sem foto para comparar,
+        modelo ou foto diferente) vira FaceIDConflict, como era antes de reler.
+        """
+        from app import db
+        from app.face_audit import PHOTO_DIFF_WARN, photo_difference
+
+        problem = ""
+        exported = self.export_users(with_photos=True)
+        if exported is None:
+            problem = "export indisponível para conferir"
+        elif not registrations or not all(registrations):
+            problem = "matrícula do outro usuário não veio no export"
+        else:
+            mine = next((u for u in exported if u.user_id == str(registration)), None)
+            for reg in registrations:
+                other = next((u for u in exported if u.user_id == reg), None)
+                if mine is None or other is None or not other.has_model:
+                    problem = f"{reg} sem rosto no facial"
+                    break
+                if other.face_id == mine.face_id or any(
+                    u.face_id == other.face_id and u.user_id != reg for u in exported
+                ):
+                    problem = f"{reg} ainda divide o FaceID {other.face_id}"
+                    break
+                other_signature, other_shared, _regs, other_folders = self._face_reading(reg)
+                if (
+                    other_shared
+                    or not other_signature
+                    or not other_folders
+                    or any(conflict_folders.get(folder) != model for folder, model in other_folders.items())
+                ):
+                    problem = f"modelo do rosto de {reg} mudou desde a leitura do conflito"
+                    break
+                member = db.get_member_by_registration(reg)
+                photo = Path(member.photo_path) if member and member.photo_path else None
+                if photo is None or not photo.is_file():
+                    problem = f"{reg} sem foto neste PC para comparar"
+                    break
+                difference = photo_difference(photo.read_bytes(), other.photo)
+                if difference is None or difference >= PHOTO_DIFF_WARN:
+                    problem = f"foto de {reg} no facial não confere (diferença {difference})"
+                    break
+        if problem:
+            logger.error("Conflito de %s (reg=%s) não confirmado como passageiro: %s", name, registration, problem)
+            self._raise_conflict(registration, name, shared, registrations)
+        logger.info(
+            "Conflito passageiro de %s (reg=%s) em %s: %s seguem com o rosto deles",
+            name,
+            registration,
+            self.base_url,
+            ", ".join(shared),
+        )
 
     def _panel_http(self) -> httpx.Client:
         """Sessão do painel web: login por cookie, sem Basic Auth."""
@@ -380,7 +489,13 @@ class IntelbrasClient:
         except DeviceError as exc:
             logger.warning("Rollback do usuário %s falhou: %s", registration, exc)
 
-    def _raise_conflict(self, registration: str, name: str, others: list[str]) -> None:
+    def _raise_conflict(
+        self,
+        registration: str,
+        name: str,
+        others: list[str],
+        registrations: Optional[list[str]] = None,
+    ) -> None:
         logger.error(
             "Face de %s (reg=%s) ficou no FaceID de %s em %s",
             name,
@@ -388,11 +503,12 @@ class IntelbrasClient:
             ", ".join(others),
             self.base_url,
         )
-        exported = self.export_users() or []
-        face_id = next((u.face_id for u in exported if u.user_id == str(registration)), "")
-        registrations = [
-            u.user_id for u in exported if face_id and u.face_id == face_id and u.user_id != str(registration)
-        ]
+        if registrations is None:
+            exported = self.export_users() or []
+            face_id = next((u.face_id for u in exported if u.user_id == str(registration)), "")
+            registrations = [
+                u.user_id for u in exported if face_id and u.face_id == face_id and u.user_id != str(registration)
+            ]
         # Na térmica e na normal, todo rosto novo caiu no FaceID do último
         # cadastrado, com pessoas diferentes: é a contagem do aparelho, não a foto.
         raise FaceIDConflict(
@@ -622,8 +738,12 @@ class IntelbrasClient:
         _ = previous_device_user_id
         self.ping()
         existing = self.find_user_by_registration(registration)
-        if existing and not self.face_shared_with(registration) and self._face_signature(registration):
-            return CreatedUser(device_user_id=int(existing["ID"]), registration=registration, face_ok=True)
+        if existing:
+            # Uma leitura do export responde as duas perguntas: tem modelo e ninguém mais no FaceID.
+            # Sem export (signature None) o sócio é recriado, como antes.
+            signature, shared = self._face_state(registration)
+            if signature and not shared:
+                return CreatedUser(device_user_id=int(existing["ID"]), registration=registration, face_ok=True)
         if not image_path or not Path(image_path).exists():
             raise DeviceError(
                 f"A foto salva de {name} não está neste PC, e o facial {self.base_url} precisa dela "
