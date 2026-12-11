@@ -31,6 +31,7 @@
     {% if lan_ip_warning %}
       <div class="flash flash-error" role="alert" id="lan-ip-warning">{{ lan_ip_warning }}</div>
     {% endif %}
+    <div id="registration-alerts" class="registration-alerts" role="alert" aria-live="polite"></div>
     {% if update_result and not update_result.ok %}
       <div class="flash flash-error" role="alert">{{ update_result.message }}</div>
     {% endif %}
@@ -162,6 +163,90 @@
           navigator.sendBeacon("{{ url_for('main.fechar_aba') }}");
         }
       });
+    })();
+  </script>
+  <script>
+    // Cadastros em segundo plano: um alerta fixo por cadastro com erro, sem som.
+    // Só some por Tirar outra foto ou Descartar. A tela de cadastro usa a mesma consulta.
+    (function () {
+      const box = document.getElementById("registration-alerts");
+      const headers = { Accept: "application/json", "X-Requested-With": "XMLHttpRequest" };
+      const retakeUrl = "{{ url_for('main.cadastrar') }}?refazer=";
+      let lastKey = null;
+
+      function button(label, cls) {
+        const el = document.createElement("button");
+        el.type = "button";
+        el.className = "btn btn-sm " + cls;
+        el.textContent = label;
+        return el;
+      }
+
+      function retakeLink(job) {
+        const link = document.createElement("a");
+        link.className = "btn btn-sm btn-primary";
+        link.href = retakeUrl + encodeURIComponent(job.id);
+        link.textContent = "Tirar outra foto";
+        return link;
+      }
+
+      async function discard(job) {
+        if (!window.confirm("Descartar o cadastro de " + job.name + "? A foto tirada é apagada.")) return;
+        try {
+          const response = await fetch("/cadastros/" + encodeURIComponent(job.id) + "/descartar", {
+            method: "POST",
+            headers,
+          });
+          const data = await response.json();
+          if (!data.ok) window.alert(data.error || "Não foi possível descartar.");
+        } catch (_) {
+          window.alert("Não foi possível descartar. Tente de novo.");
+        }
+        refresh();
+      }
+
+      function renderAlerts(jobs) {
+        const failed = jobs.filter((job) => job.state === "failed");
+        const key = JSON.stringify(failed.map((job) => [job.id, job.error]));
+        if (key === lastKey) return;
+        lastKey = key;
+        box.replaceChildren();
+        failed.forEach((job) => {
+          const item = document.createElement("div");
+          item.className = "flash flash-error registration-alert";
+          const text = document.createElement("span");
+          text.className = "alert-text";
+          const name = document.createElement("strong");
+          name.textContent = job.name;
+          const error = document.createElement("em");
+          error.textContent = job.error || "erro sem detalhe";
+          text.append("❌ Cadastro de ", name, " não foi concluído: ", error);
+          const actions = document.createElement("span");
+          actions.className = "alert-actions";
+          const drop = button("Descartar", "btn-secondary");
+          drop.addEventListener("click", () => discard(job));
+          actions.append(retakeLink(job), drop);
+          item.append(text, actions);
+          box.append(item);
+        });
+      }
+
+      async function refresh() {
+        try {
+          const response = await fetch("{{ url_for('main.cadastros_fila') }}", { headers });
+          if (!response.ok) return;
+          const data = await response.json();
+          const jobs = data.jobs || [];
+          renderAlerts(jobs);
+          document.dispatchEvent(new CustomEvent("acesso:fila", { detail: jobs }));
+        } catch (_) {
+          // Programa reiniciando ou fora do ar: tenta de novo na próxima volta.
+        }
+      }
+
+      window.__acessoFila = { refresh, discard, retakeLink };
+      refresh();
+      setInterval(refresh, 3000);
     })();
   </script>
 </body>

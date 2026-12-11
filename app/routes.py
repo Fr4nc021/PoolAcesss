@@ -305,21 +305,39 @@ def sync_foto(filename: str):
     return send_from_directory(PHOTOS_DIR, safe)
 
 
+def _retake_job(raw: object) -> Optional[db.RegistrationJob]:
+    """Job com erro que a foto nova vai refazer, ou None."""
+    try:
+        job_id = int(str(raw or "").strip())
+    except ValueError:
+        return None
+    job = db.get_job(job_id)
+    return job if job is not None and job.state == "failed" else None
+
+
 @bp.route("/cadastrar", methods=["GET", "POST"])
 @_blocks_update
 def cadastrar():
     if request.method == "GET":
+        retake = _retake_job(request.args.get("refazer"))
+        if request.args.get("refazer") and retake is None:
+            flash("Esse cadastro não está mais esperando outra foto.", "error")
         return render_template(
             "cadastrar.html",
             validity_days=VALIDITY_DAYS,
-        expiry_hour=EXPIRY_HOUR,
+            expiry_hour=EXPIRY_HOUR,
             app_title=APP_TITLE,
             pools=registration_pools(),
+            retake=retake,
+            retake_pools=set((retake.pool or "").split(",")) if retake else set(),
         )
+
+    from app import registration_queue
 
     name = (request.form.get("name") or "").strip()
     pool = normalize_pool_ids(request.form.getlist("pool"))
     photo = request.files.get("photo")
+    retake_raw = (request.form.get("retake_of") or "").strip()
 
     def fail(message: str, code: int = 400):
         if _wants_json():
@@ -339,56 +357,74 @@ def cadastrar():
     if not _allowed_file(photo.filename):
         return fail("Formato de foto inválido. Use JPG ou PNG.")
 
+    retake_of = None
+    if retake_raw:
+        retake = _retake_job(retake_raw)
+        if retake is None:
+            return fail("Esse cadastro não está mais esperando outra foto.", 409)
+        retake_of = retake.id
+
     try:
         photo_path = _save_upload(photo, name)
     except Exception as exc:
         logger.exception("Falha ao salvar foto")
         return fail(f"Não foi possível salvar a foto: {exc}", 500)
 
-    client = fleet_for_pool(pool)
     try:
-        created = client.register_member(name, photo_path)
-        expires_at = exam_expires_from(datetime.now())
-        member = db.create_member(
-            name=name,
-            registration=created.registration,
-            device_user_id=created.device_user_id,
-            photo_path=str(photo_path),
-            expires_at=expires_at,
-            pool=pool,
-        )
-    except DeviceError as exc:
-        logger.exception("Falha no cadastro facial")
-        if photo_path.exists():
-            photo_path.unlink(missing_ok=True)
-        return fail(f"Não foi possível cadastrar no equipamento: {exc}", 502)
+        job, warning = registration_queue.enqueue(name, pool, photo_path, retake_of=retake_of)
+    except registration_queue.RetakeError as exc:
+        photo_path.unlink(missing_ok=True)
+        return fail(str(exc), 409)
     except Exception as exc:
-        logger.exception("Erro inesperado no cadastro")
-        if photo_path.exists():
-            photo_path.unlink(missing_ok=True)
+        logger.exception("Falha ao pôr o cadastro na fila")
+        photo_path.unlink(missing_ok=True)
         return fail(f"Erro inesperado: {exc}", 500)
 
-    msg = (
-        f"{member.name} cadastrado(a) (matrícula {member.registration}). "
-        f"Exame médico válido até {data_hora(member.medical_exam_expires_at)}; "
-        "nesse horário a face é apagada do Intelbras. "
-        f"Foto confirmada no Intelbras ({pool_label(pool)})."
-    )
-
-    request_sync()
+    msg = f"{job.name} entrou na fila do Intelbras."
 
     if _wants_json():
-        return jsonify(
-            {
-                "ok": True,
-                "message": msg,
-                "face_ok": True,
-                "redirect": url_for("main.membros"),
-            }
-        )
+        return jsonify({"ok": True, "job_id": job.id, "warning": warning, "message": msg})
 
     flash(msg, "success")
-    return redirect(url_for("main.membros"))
+    if warning:
+        flash(warning, "warning")
+    return redirect(url_for("main.cadastrar"))
+
+
+def _job_view(job: db.RegistrationJob) -> dict:
+    return {
+        "id": job.id,
+        "name": job.name,
+        "registration": job.registration,
+        "pool_label": job.pool_label,
+        "state": job.state,
+        "error": job.error,
+        "member_id": job.member_id,
+    }
+
+
+@bp.get("/cadastros/fila")
+def cadastros_fila():
+    """Cadastros deste PC: na fila, enviando, com erro e liberados há pouco."""
+    return jsonify({"ok": True, "jobs": [_job_view(job) for job in db.list_jobs()]})
+
+
+@bp.post("/cadastros/<int:job_id>/descartar")
+def cadastros_descartar(job_id: int):
+    from app import registration_queue
+
+    try:
+        job = registration_queue.discard(job_id)
+    except registration_queue.RetakeError as exc:
+        if _wants_json():
+            return jsonify({"ok": False, "error": str(exc)}), 409
+        flash(str(exc), "error")
+        return redirect(request.referrer or url_for("main.cadastrar"))
+    message = f"Cadastro de {job.name} descartado."
+    if _wants_json():
+        return jsonify({"ok": True, "message": message})
+    flash(message, "success")
+    return redirect(request.referrer or url_for("main.cadastrar"))
 
 
 @bp.get("/membros")

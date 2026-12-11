@@ -109,6 +109,23 @@ def init_db() -> None:
             )
             """
         )
+        # Fila do cadastro facial. Só deste PC: não vai para a sincronização nem para a nuvem.
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS registration_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                registration TEXT NOT NULL UNIQUE,
+                pool TEXT,
+                photo_path TEXT NOT NULL,
+                state TEXT NOT NULL,
+                error TEXT,
+                requested_at TEXT NOT NULL,
+                finished_at TEXT,
+                member_id INTEGER
+            )
+            """
+        )
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
@@ -929,3 +946,172 @@ def count_access_events_since(since: datetime, result: Optional[str] = None) -> 
             params,
         ).fetchone()
     return int(row["c"]) if row else 0
+
+
+# --- Fila do cadastro facial (só deste PC) ---------------------------------
+
+JOB_ACTIVE_STATES = ("queued", "sending")
+
+
+@dataclass
+class RegistrationJob:
+    id: int
+    name: str
+    registration: str
+    pool: Optional[str]
+    photo_path: str
+    state: str
+    error: Optional[str]
+    requested_at: datetime
+    finished_at: Optional[datetime]
+    member_id: Optional[int]
+
+    @property
+    def pool_label(self) -> str:
+        return pool_label(self.pool)
+
+
+def _row_to_job(row: sqlite3.Row) -> RegistrationJob:
+    return RegistrationJob(
+        id=row["id"],
+        name=row["name"],
+        registration=row["registration"],
+        pool=row["pool"],
+        photo_path=row["photo_path"],
+        state=row["state"],
+        error=row["error"],
+        requested_at=_parse_dt(row["requested_at"]),
+        finished_at=_parse_dt(row["finished_at"]) if row["finished_at"] else None,
+        member_id=row["member_id"],
+    )
+
+
+def create_job(
+    *,
+    name: str,
+    registration: str,
+    pool: Optional[str],
+    photo_path: str,
+    requested_at: Optional[datetime] = None,
+) -> RegistrationJob:
+    when = requested_at or datetime.now()
+    with get_connection() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO registration_jobs (name, registration, pool, photo_path, state, requested_at)
+            VALUES (?, ?, ?, ?, 'queued', ?)
+            """,
+            (name.strip(), registration, pool, photo_path, when.isoformat(timespec="seconds")),
+        )
+        job_id = cur.lastrowid
+    job = get_job(job_id)
+    assert job is not None
+    return job
+
+
+def get_job(job_id: int) -> Optional[RegistrationJob]:
+    with get_connection() as conn:
+        row = conn.execute("SELECT * FROM registration_jobs WHERE id = ?", (job_id,)).fetchone()
+    return _row_to_job(row) if row else None
+
+
+def list_jobs(done_within: timedelta = timedelta(minutes=2)) -> list[RegistrationJob]:
+    """Na fila, enviando e com erro, mais os liberados há pouco."""
+    since = (datetime.now() - done_within).isoformat(timespec="seconds")
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM registration_jobs
+            WHERE state IN ('queued', 'sending', 'failed')
+               OR (state = 'done' AND finished_at >= ?)
+            ORDER BY id ASC
+            """,
+            (since,),
+        ).fetchall()
+    return [_row_to_job(row) for row in rows]
+
+
+def list_jobs_in_state(state: str) -> list[RegistrationJob]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM registration_jobs WHERE state = ? ORDER BY id ASC",
+            (state,),
+        ).fetchall()
+    return [_row_to_job(row) for row in rows]
+
+
+def next_queued_job() -> Optional[RegistrationJob]:
+    jobs = list_jobs_in_state("queued")
+    return jobs[0] if jobs else None
+
+
+def claim_job(job_id: int) -> bool:
+    """queued -> sending. False se outra thread já pegou."""
+    with get_connection() as conn:
+        cur = conn.execute(
+            "UPDATE registration_jobs SET state = 'sending' WHERE id = ? AND state = 'queued'",
+            (job_id,),
+        )
+        return cur.rowcount > 0
+
+
+def set_job_state(
+    job_id: int,
+    state: str,
+    *,
+    error: Optional[str] = None,
+    member_id: Optional[int] = None,
+) -> None:
+    finished = datetime.now().isoformat(timespec="seconds") if state in {"done", "failed"} else None
+    with get_connection() as conn:
+        conn.execute(
+            """
+            UPDATE registration_jobs
+            SET state = ?, error = ?, member_id = ?, finished_at = ?
+            WHERE id = ?
+            """,
+            (state, error, member_id, finished, job_id),
+        )
+
+
+def delete_job(job_id: int) -> bool:
+    with get_connection() as conn:
+        cur = conn.execute("DELETE FROM registration_jobs WHERE id = ?", (job_id,))
+        return cur.rowcount > 0
+
+
+def pending_job_count() -> int:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM registration_jobs WHERE state IN ('queued', 'sending')"
+        ).fetchone()
+    return int(row["c"]) if row else 0
+
+
+def registration_taken(registration: str) -> bool:
+    """Matrícula já usada por um sócio, um cadastro na fila ou uma exclusão."""
+    with get_connection() as conn:
+        for table in ("members", "registration_jobs", "member_deletions"):
+            row = conn.execute(
+                f"SELECT 1 FROM {table} WHERE registration = ?", (registration,)
+            ).fetchone()
+            if row:
+                return True
+    return False
+
+
+def name_in_use(name: str) -> Optional[str]:
+    """'cadastrado' ou 'fila' se o nome já existe (sem diferenciar maiúsculas), senão None."""
+    wanted = " ".join(name.split()).casefold()
+    if not wanted:
+        return None
+    with get_connection() as conn:
+        members = conn.execute("SELECT name FROM members").fetchall()
+        jobs = conn.execute(
+            "SELECT name FROM registration_jobs WHERE state IN ('queued', 'sending', 'failed')"
+        ).fetchall()
+    if any(" ".join(row["name"].split()).casefold() == wanted for row in members):
+        return "cadastrado"
+    if any(" ".join(row["name"].split()).casefold() == wanted for row in jobs):
+        return "fila"
+    return None

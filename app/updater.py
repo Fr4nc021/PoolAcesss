@@ -117,6 +117,20 @@ def busy_operation() -> Iterator[None]:
             _busy -= 1
 
 
+def _registrations_pending() -> bool:
+    """Cadastro na fila ou sendo enviado ao facial segura a instalação."""
+    from app import registration_queue  # aqui dentro: registration_queue importa este módulo
+
+    try:
+        return registration_queue.pending_count() > 0
+    except Exception:  # noqa: BLE001 — sem conseguir ler a fila, não trava a instalação
+        logger.exception("Não foi possível ler a fila de cadastro")
+        return False
+
+
+REGISTRATIONS_PENDING_MSG = "Há cadastros em andamento. Tente em instantes."
+
+
 def _get_limited(client: httpx.Client, url: str, limit: int) -> bytes:
     if not url.startswith("https://"):
         raise UpdateError("Endereço de download sem HTTPS.")
@@ -240,6 +254,8 @@ def install() -> None:
             raise UpdateError(
                 "Há um cadastro em andamento. Termine e clique em Instalar de novo."
             )
+        if _registrations_pending():
+            raise UpdateError(REGISTRATIONS_PENDING_MSG)
         staging, manifest = _staged, _staged_manifest
         if (
             _state.get("state") != "ready"
@@ -361,6 +377,8 @@ def rollback() -> str:
             raise UpdateError("Uma instalação já começou.")
         if _busy > 0:
             raise UpdateError("Há um cadastro em andamento. Termine e clique de novo.")
+        if _registrations_pending():
+            raise UpdateError(REGISTRATIONS_PENDING_MSG)
         _installing = True
     try:
         staging = UPDATE_DIR / "staging" / f"voltar-{version}"
