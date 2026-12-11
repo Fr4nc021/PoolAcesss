@@ -1091,3 +1091,83 @@ body {
   padding-left: 1.1rem;
   line-height: 1.45;
 }
+
+.flash-warning {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-color: rgba(154, 107, 18, 0.25);
+}
+
+/* Cadastro em segundo plano: alerta fixo no topo e lista da fila */
+.registration-alerts {
+  display: grid;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+}
+
+.registration-alerts:empty {
+  display: none;
+}
+
+.registration-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 1rem;
+}
+
+.registration-alert .alert-text {
+  flex: 1 1 20rem;
+}
+
+.registration-alert .alert-actions,
+.queue-item .queue-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.queue-panel h2 {
+  margin-top: 0;
+}
+
+.queue-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.queue-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  padding: 0.7rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+}
+
+.queue-item .queue-name {
+  font-weight: 600;
+}
+
+.queue-item .queue-pool {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.queue-item .queue-state {
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.queue-item .queue-error {
+  flex-basis: 100%;
+  color: var(--err);
+  margin: 0;
+}

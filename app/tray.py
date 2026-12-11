@@ -248,7 +248,23 @@ def _ask_close_from_browser() -> None:
     _shutdown(_tray_icon)
 
 
+def _close_question() -> str:
+    try:
+        from app.registration_queue import pending_count
+
+        pending = pending_count()
+    except Exception:  # noqa: BLE001 — a pergunta sai mesmo sem ler a fila
+        pending = 0
+    if not pending:
+        return "Fechar programa?"
+    return (
+        f"Há {pending} cadastro(s) em andamento. Eles continuam quando o programa abrir de novo.\n\n"
+        "Fechar programa?"
+    )
+
+
 def _ask_yes_no() -> bool:
+    question = _close_question()
     if os.name != "nt":
         zenity = shutil.which("zenity")
         if not zenity:
@@ -260,14 +276,14 @@ def _ask_yes_no() -> bool:
                 "--question",
                 "--no-wrap",
                 "--title=Acesso Piscinas",
-                "--text=Fechar programa?",
+                f"--text={question}",
             ],
             check=False,
         )
         return result.returncode == 0
     answer = ctypes.windll.user32.MessageBoxW(
         None,
-        "Fechar programa?",
+        question,
         "Acesso Piscinas",
         _MB_YESNO | _MB_ICONQUESTION | _MB_TOPMOST,
     )

@@ -11,6 +11,7 @@ Quando o exame vence, o sistema remove o usuário do equipamento automaticamente
 ## Funcionalidades
 
 - Cadastro de membro com nome + foto → envia face ao equipamento
+- Cadastro confirma em segundo plano; erro aparece no topo da tela
 - Controle de validade (padrão: **30 dias**, vencendo às **22h** do último dia)
 - Renovação ao confirmar exame médico (`+VALIDITY_DAYS`)
 - Remoção automática no equipamento quando o exame expira

@@ -20,6 +20,7 @@ from app.config import (
 )
 from app.expiry import start_expiry_worker
 from app.netcheck import lan_ip_problem
+from app.registration_queue import start_registration_worker
 from app.routes import bp
 from app.shortcut import ensure_desktop_shortcut
 from app.sync import start_sync_worker, status_view
@@ -59,7 +60,9 @@ def create_app() -> Flask:
     def _ensure_background_workers():
         start_expiry_worker()
         start_sync_worker()
-        if request.endpoint != "main.fechar_aba":
+        start_registration_worker()
+        # A consulta da fila roda a cada 3 s em toda aba aberta: ela não é sinal de página nova.
+        if request.endpoint not in {"main.fechar_aba", "main.cadastros_fila"}:
             cancel_close_prompt()
 
     @app.context_processor
@@ -90,6 +93,7 @@ def main() -> None:
     start_tray()
     start_expiry_worker()
     start_sync_worker()
+    start_registration_worker()
     start_update_worker()
     devices = ", ".join(configured_device_urls()) or "(nenhum facial configurado)"
     sync = sync_settings()
