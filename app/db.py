@@ -126,6 +126,8 @@ def init_db() -> None:
             )
             """
         )
+        # register: sócio novo. renew: OK exame de um sócio que já existe (member_id).
+        _ensure_column(conn, "registration_jobs", "kind", "TEXT NOT NULL DEFAULT 'register'")
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, column: str, ddl: str) -> None:
@@ -965,6 +967,11 @@ class RegistrationJob:
     requested_at: datetime
     finished_at: Optional[datetime]
     member_id: Optional[int]
+    kind: str = "register"
+
+    @property
+    def is_renewal(self) -> bool:
+        return self.kind == "renew"
 
     @property
     def pool_label(self) -> str:
@@ -983,6 +990,7 @@ def _row_to_job(row: sqlite3.Row) -> RegistrationJob:
         requested_at=_parse_dt(row["requested_at"]),
         finished_at=_parse_dt(row["finished_at"]) if row["finished_at"] else None,
         member_id=row["member_id"],
+        kind=row["kind"] or "register",
     )
 
 
@@ -993,15 +1001,18 @@ def create_job(
     pool: Optional[str],
     photo_path: str,
     requested_at: Optional[datetime] = None,
+    kind: str = "register",
+    member_id: Optional[int] = None,
 ) -> RegistrationJob:
     when = requested_at or datetime.now()
     with get_connection() as conn:
         cur = conn.execute(
             """
-            INSERT INTO registration_jobs (name, registration, pool, photo_path, state, requested_at)
-            VALUES (?, ?, ?, ?, 'queued', ?)
+            INSERT INTO registration_jobs
+                (name, registration, pool, photo_path, state, requested_at, kind, member_id)
+            VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)
             """,
-            (name.strip(), registration, pool, photo_path, when.isoformat(timespec="seconds")),
+            (name.strip(), registration, pool, photo_path, when.isoformat(timespec="seconds"), kind, member_id),
         )
         job_id = cur.lastrowid
     job = get_job(job_id)
@@ -1067,7 +1078,7 @@ def set_job_state(
         conn.execute(
             """
             UPDATE registration_jobs
-            SET state = ?, error = ?, member_id = ?, finished_at = ?
+            SET state = ?, error = ?, member_id = COALESCE(?, member_id), finished_at = ?
             WHERE id = ?
             """,
             (state, error, member_id, finished, job_id),
@@ -1078,6 +1089,14 @@ def delete_job(job_id: int) -> bool:
     with get_connection() as conn:
         cur = conn.execute("DELETE FROM registration_jobs WHERE id = ?", (job_id,))
         return cur.rowcount > 0
+
+
+def job_for_registration(registration: str) -> Optional[RegistrationJob]:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM registration_jobs WHERE registration = ?", (registration,)
+        ).fetchone()
+    return _row_to_job(row) if row else None
 
 
 def pending_job_count() -> int:

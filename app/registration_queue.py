@@ -4,6 +4,10 @@ O botão Cadastrar só salva a foto e põe o cadastro aqui. Duas threads mandam
 ao facial com a mesma lógica de antes (DeviceFleet.register_member) e, só
 quando o facial confirma, o sócio entra em members. A fila é só deste PC:
 não vai para a sincronização nem para a nuvem.
+
+O OK exame (renovação) usa a mesma fila: o exame só é renovado no banco
+depois que o facial confirma (DeviceFleet.renew_member), contando da hora do
+clique.
 """
 
 from __future__ import annotations
@@ -16,7 +20,13 @@ from typing import Optional
 
 from app import db
 from app.config import exam_expires_from
-from app.intelbras_client import DeviceError, FaceIDConflict, fleet_for_pool, registration_fits_panel
+from app.intelbras_client import (
+    DeviceError,
+    FaceIDConflict,
+    face_photo,
+    fleet_for_pool,
+    registration_fits_panel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,13 +113,75 @@ def enqueue(
     return job, warning
 
 
+class AlreadyQueued(Exception):
+    """Esse sócio já tem uma renovação na fila ou sendo enviada."""
+
+
+def enqueue_renewal(member: db.Member, photo_path: Optional[Path | str]) -> db.RegistrationJob:
+    """Põe o OK exame de um sócio na fila. A foto é a salva dele: nunca é apagada pela fila."""
+    with _enqueue_lock:
+        old = db.job_for_registration(member.registration)
+        if old is not None:
+            if old.state in {"queued", "sending"}:
+                raise AlreadyQueued(f"O OK exame de {member.name} já está na fila do Intelbras.")
+            # registration é UNIQUE: o job antigo (cadastro feito ou renovação anterior) sai.
+            db.delete_job(old.id)
+        job = db.create_job(
+            name=member.name,
+            registration=member.registration,
+            pool=member.pool,
+            photo_path=str(photo_path) if photo_path else "",
+            kind="renew",
+            member_id=member.id,
+        )
+    start_registration_worker()
+    _wake_event.set()
+    return job
+
+
+def retry(job_id: int) -> db.RegistrationJob:
+    """Renovação com erro volta para a fila com a foto que o sócio tem agora."""
+    with _enqueue_lock:
+        job = db.get_job(job_id)
+        if job is None or job.state != "failed" or not job.is_renewal:
+            raise RetakeError("Essa renovação não está mais esperando.")
+        member = db.get_member(job.member_id) if job.member_id else None
+        if member is None:
+            db.delete_job(job.id)
+            raise RetakeError(f"{job.name} não está mais cadastrado.")
+        db.delete_job(job.id)
+        photo = ""
+        if member.photo_path and Path(member.photo_path).is_file():
+            try:
+                photo = str(face_photo(Path(member.photo_path)))
+            except DeviceError:
+                photo = member.photo_path
+        new_job = db.create_job(
+            name=member.name,
+            registration=member.registration,
+            pool=member.pool,
+            photo_path=photo,
+            # O exame continua contando do primeiro clique.
+            requested_at=job.requested_at,
+            kind="renew",
+            member_id=member.id,
+        )
+    start_registration_worker()
+    _wake_event.set()
+    return new_job
+
+
 def discard(job_id: int) -> db.RegistrationJob:
-    """Apaga um job com erro e a foto dele. O facial já foi limpo pelo rollback."""
+    """Apaga um job com erro e a foto dele. O facial já foi limpo pelo rollback.
+
+    Renovação: só some o aviso; a foto é a do sócio e fica.
+    """
     job = db.get_job(job_id)
     if job is None or job.state != "failed":
         raise RetakeError("Só dá para descartar um cadastro que deu erro.")
     db.delete_job(job.id)
-    _remove_photo(job.photo_path)
+    if not job.is_renewal:
+        _remove_photo(job.photo_path)
     return job
 
 
@@ -177,7 +249,52 @@ def _claim():
     return None
 
 
+def _run_renewal(job: db.RegistrationJob, fleet) -> None:
+    member = db.get_member(job.member_id) if job.member_id else None
+    if member is None:
+        db.set_job_state(job.id, "failed", error="O sócio foi excluído antes do envio.")
+        return
+    photo = Path(job.photo_path) if job.photo_path else None
+    try:
+        created = fleet.renew_member(
+            name=member.name,
+            registration=member.registration,
+            image_path=photo,
+            previous_device_user_id=member.device_user_id,
+        )
+    except (DeviceError, FaceIDConflict) as exc:
+        logger.error("Renovação de %s (%s) não concluída: %s", member.name, member.registration, exc)
+        db.set_job_state(job.id, "failed", error=str(exc))
+        return
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Erro inesperado na renovação de %s", member.name)
+        db.set_job_state(job.id, "failed", error=f"Erro inesperado: {exc}")
+        return
+
+    # O exame conta da hora do clique, não da confirmação.
+    updated = db.renew_member(member.id, expires_at=exam_expires_from(job.requested_at))
+    if updated is None:
+        # Excluído enquanto o facial recebia: ele não pode ficar no aparelho.
+        try:
+            fleet.delete_user(registration=member.registration)
+        except DeviceError as cleanup:
+            logger.warning("Não foi possível tirar %s do facial: %s", member.registration, cleanup)
+        db.set_job_state(job.id, "failed", error="O sócio foi excluído durante o envio.")
+        return
+    if created.device_user_id != member.device_user_id:
+        db.update_device_user_id(member.id, created.device_user_id)
+    db.set_job_state(job.id, "done", member_id=member.id)
+    from app.expiry import reschedule
+    from app.sync import request_sync
+
+    request_sync()
+    reschedule()
+
+
 def _run(job: db.RegistrationJob, fleet) -> None:
+    if job.is_renewal:
+        _run_renewal(job, fleet)
+        return
     try:
         created = fleet.register_member(job.name, Path(job.photo_path), registration=job.registration)
     except (DeviceError, FaceIDConflict) as exc:
@@ -242,6 +359,10 @@ def _process_one() -> bool:
 def _resume_interrupted(jobs: list[db.RegistrationJob]) -> None:
     """Programa fechou no meio: apaga o que pode ter ficado no facial e põe de volta na fila."""
     for job in jobs:
+        if job.is_renewal:
+            # Renovar de novo é seguro: quem já está com o rosto no facial fica como está.
+            db.set_job_state(job.id, "queued")
+            continue
         fleet = fleet_for_pool(job.pool)
         locks = _acquire(_job_urls(fleet))
         try:

@@ -264,6 +264,99 @@ def test_same_name_only_warns(tmp: Path) -> None:
         _wait(item.id)
 
 
+def _member_on_device(tmp: Path, devices, name: str, registration: str):
+    """Sócio cadastrado pela fila."""
+    photo = _picture(tmp, name.lower())
+    job, _ = rq.enqueue(name, "normal", photo, registration=registration)
+    done = _wait(job.id)
+    assert done.state == "done", done.error
+    return db.get_member(done.member_id), photo
+
+
+def test_renewal_queued(tmp: Path) -> None:
+    devices = _env(tmp, "renova", slow=True)
+    member, photo = _member_on_device(tmp, devices, "Iara", "AP30000001")
+    db.mark_blocked(member.id)
+    devices["normal"].users.pop(next(k for k, u in devices["normal"].users.items() if u["UserID"] == "AP30000001"))
+    SlowClient.delay = 0.4
+    try:
+        clicked = datetime.now()
+        started = time.monotonic()
+        job = rq.enqueue_renewal(db.get_member(member.id), photo)
+        assert time.monotonic() - started < 0.3, "OK exame não espera o facial"
+        assert job.is_renewal and job.member_id == member.id
+        assert db.get_member(member.id).access_blocked, "só renova depois da confirmação"
+        try:
+            rq.enqueue_renewal(db.get_member(member.id), photo)
+        except rq.AlreadyQueued:
+            pass
+        else:
+            raise AssertionError("segundo OK exame do mesmo sócio não entra na fila")
+        done = _wait(job.id)
+    finally:
+        SlowClient.delay = 0.0
+    assert done.state == "done", done.error
+    renewed = db.get_member(member.id)
+    assert not renewed.access_blocked and not renewed.is_expired
+    assert renewed.medical_exam_expires_at == config.exam_expires_from(job.requested_at)
+    assert abs((job.requested_at - clicked).total_seconds()) < 2, "vencimento conta da hora do clique"
+    assert devices["normal"]._by_userid("AP30000001") is not None, "voltou ao facial com a foto salva"
+    assert photo.is_file()
+
+
+def test_renewal_refused_keeps_photo(tmp: Path) -> None:
+    devices = _env(tmp, "renova_recusada")
+    member, photo = _member_on_device(tmp, devices, "Joel", "AP30000002")
+    db.mark_blocked(member.id)
+    devices["normal"].users.pop(next(k for k, u in devices["normal"].users.items() if u["UserID"] == "AP30000002"))
+    devices["normal"].faces_ok = False
+    job = rq.enqueue_renewal(db.get_member(member.id), photo)
+    failed = _wait(job.id)
+    assert failed.state == "failed" and failed.is_renewal
+    assert db.get_member(member.id).access_blocked, "exame não renovado"
+    assert db.pending_job_count() == 0
+
+    devices["normal"].faces_ok = True
+    again = rq.retry(job.id)
+    assert again.requested_at == job.requested_at, "continua contando do primeiro clique"
+    done = _wait(again.id)
+    assert done.state == "done", done.error
+    assert not db.get_member(member.id).access_blocked
+
+    devices["normal"].faces_ok = False
+    db.mark_blocked(member.id)
+    devices["normal"].users.pop(next(k for k, u in devices["normal"].users.items() if u["UserID"] == "AP30000002"))
+    third = _wait(rq.enqueue_renewal(db.get_member(member.id), photo).id)
+    assert third.state == "failed"
+    rq.discard(third.id)
+    assert photo.is_file(), "descartar a renovação não apaga a foto do sócio"
+    assert db.get_member(member.id) is not None
+
+
+def test_renewal_resume_does_not_delete(tmp: Path) -> None:
+    devices = _env(tmp, "renova_retomada")
+    member, photo = _member_on_device(tmp, devices, "Lia", "AP30000003")
+    rq.stop_registration_worker()
+    job = rq.enqueue_renewal(db.get_member(member.id), photo)
+    rq.stop_registration_worker()
+    if db.get_job(job.id).state == "queued":
+        assert db.claim_job(job.id)
+    deletes = []
+    original_handler = devices["normal"].handler
+
+    def handler(request):
+        if request.url.path == "/api/user/del":
+            deletes.append(request.content)
+        return original_handler(request)
+
+    devices["normal"].handler = handler
+    rq._resumed = False
+    rq.start_registration_worker()
+    done = _wait(job.id)
+    assert done.state == "done", done.error
+    assert not deletes, "sócio com rosto no facial não é apagado na retomada"
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -277,6 +370,9 @@ def main() -> None:
             test_resume_interrupted(root)
             test_update_waits_for_queue(root)
             test_same_name_only_warns(root)
+            test_renewal_queued(root)
+            test_renewal_refused_keeps_photo(root)
+            test_renewal_resume_does_not_delete(root)
         finally:
             rq.stop_registration_worker()
     print("background registration ok")

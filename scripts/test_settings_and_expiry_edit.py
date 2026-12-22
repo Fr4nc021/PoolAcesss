@@ -70,6 +70,9 @@ def _client(app):
 def _app(fleet: FakeFleet):
     routes.fleet_for_pool = lambda _pool: fleet
     expiry.fleet_for_pool = lambda _pool: fleet
+    import app.registration_queue as registration_queue
+
+    registration_queue.fleet_for_pool = lambda _pool: fleet  # o OK exame vai pela fila
     main.start_expiry_worker = lambda: None
     main.start_sync_worker = lambda: None
     routes.request_sync = lambda: None
@@ -213,6 +216,19 @@ def test_adm_changes_expiry(tmp: Path) -> None:
     assert not reopened.access_blocked and "M002" in fleet.users, "data futura devolve a face"
 
 
+def _wait_renewal(registration: str, timeout: float = 10.0):
+    import time
+
+    limit = time.monotonic() + timeout
+    while time.monotonic() < limit:
+        job = db.job_for_registration(registration)
+        if job is not None and job.state in {"done", "failed"}:
+            assert job.state == "done", job.error
+            return job
+        time.sleep(0.02)
+    raise AssertionError(f"renovação de {registration} não terminou")
+
+
 def test_ok_exam_resends_saved_photo(tmp: Path) -> None:
     fleet = FakeFleet()
     app = _app(fleet)
@@ -227,6 +243,7 @@ def test_ok_exam_resends_saved_photo(tmp: Path) -> None:
     db.mark_blocked(member.id)
 
     client.post(f"/membros/{member.id}/renovar")
+    _wait_renewal("M003")
     renewed = db.get_member(member.id)
     assert not renewed.access_blocked and not renewed.is_expired
     sent = fleet.sent[-1]
@@ -241,6 +258,7 @@ def test_ok_exam_resends_saved_photo(tmp: Path) -> None:
     client.post(f"/membros/{lost.id}/renovar")
     assert db.get_member(lost.id).access_blocked, "sem foto não renova"
     assert len(fleet.sent) == before, "nem chama o facial"
+    assert db.job_for_registration("M004") is None, "nem entra na fila"
 
 
 def main_() -> None:

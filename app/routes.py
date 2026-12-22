@@ -400,6 +400,7 @@ def _job_view(job: db.RegistrationJob) -> dict:
         "state": job.state,
         "error": job.error,
         "member_id": job.member_id,
+        "kind": job.kind,
     }
 
 
@@ -425,6 +426,25 @@ def cadastros_descartar(job_id: int):
         return jsonify({"ok": True, "message": message})
     flash(message, "success")
     return redirect(request.referrer or url_for("main.cadastrar"))
+
+
+@bp.post("/cadastros/<int:job_id>/tentar")
+def cadastros_tentar(job_id: int):
+    """Renovação com erro: manda de novo (com a foto que o sócio tem agora)."""
+    from app import registration_queue
+
+    try:
+        job = registration_queue.retry(job_id)
+    except registration_queue.RetakeError as exc:
+        if _wants_json():
+            return jsonify({"ok": False, "error": str(exc)}), 409
+        flash(str(exc), "error")
+        return redirect(request.referrer or url_for("main.membros"))
+    message = f"OK exame de {job.name} voltou para a fila."
+    if _wants_json():
+        return jsonify({"ok": True, "message": message})
+    flash(message, "success")
+    return redirect(request.referrer or url_for("main.membros"))
 
 
 @bp.get("/membros")
@@ -467,36 +487,21 @@ def renovar(member_id: int):
             flash(f"A foto salva de {member.name} não abriu: {exc} Use o botão Foto.", "error")
             return _redirect_after_member_action(url_for("main.membros"))
 
-    client = fleet_for_pool(member.pool)
+    from app import registration_queue
+
     try:
-        created = client.renew_member(
-            name=member.name,
-            registration=member.registration,
-            image_path=photo_path,
-            previous_device_user_id=member.device_user_id,
-        )
-        new_expires = exam_expires_from(datetime.now())
-        updated = db.renew_member(member_id, expires_at=new_expires)
-        if updated and created.device_user_id != member.device_user_id:
-            db.update_device_user_id(member_id, created.device_user_id)
-            updated = db.get_member(member_id)
-    except DeviceError as exc:
-        logger.exception("Falha ao renovar no equipamento")
-        flash(f"Não foi possível renovar no equipamento: {exc}", "error")
+        registration_queue.enqueue_renewal(member, photo_path)
+    except registration_queue.AlreadyQueued as exc:
+        flash(str(exc), "warning")
+        return _redirect_after_member_action(url_for("main.membros"))
+    except Exception as exc:
+        logger.exception("Falha ao pôr a renovação na fila")
+        flash(f"Não foi possível renovar: {exc}", "error")
         return _redirect_after_member_action(url_for("main.membros"))
 
-    request_sync()
-    from app.expiry import reschedule
-
-    reschedule()
-    photo_note = (
-        "Foto salva reenviada e confirmada no Intelbras."
-        if member.access_blocked
-        else "Foto confirmada no Intelbras."
-    )
     flash(
-        f"Exame médico de {updated.name} renovado até {data_hora(updated.medical_exam_expires_at)}; "
-        f"nesse horário a face é apagada do Intelbras. {photo_note}",
+        f"OK exame de {member.name} entrou na fila do Intelbras. O exame é renovado quando o facial "
+        "confirmar, contando de agora; se der erro, aparece um aviso no topo da tela.",
         "success",
     )
     return _redirect_after_member_action(url_for("main.membros"))

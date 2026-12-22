@@ -182,7 +182,27 @@
         return el;
       }
 
+      async function retry(job) {
+        try {
+          const response = await fetch("/cadastros/" + encodeURIComponent(job.id) + "/tentar", {
+            method: "POST",
+            headers,
+          });
+          const data = await response.json();
+          if (!data.ok) window.alert(data.error || "Não foi possível tentar de novo.");
+        } catch (_) {
+          window.alert("Não foi possível tentar de novo.");
+        }
+        refresh();
+      }
+
       function retakeLink(job) {
+        if (job.kind === "renew") {
+          // Renovação usa a foto salva do sócio: se o facial recusou, troque pelo botão Foto e tente de novo.
+          const again = button("Tentar de novo", "btn-primary");
+          again.addEventListener("click", () => retry(job));
+          return again;
+        }
         const link = document.createElement("a");
         link.className = "btn btn-sm btn-primary";
         link.href = retakeUrl + encodeURIComponent(job.id);
@@ -191,7 +211,10 @@
       }
 
       async function discard(job) {
-        if (!window.confirm("Descartar o cadastro de " + job.name + "? A foto tirada é apagada.")) return;
+        const question = job.kind === "renew"
+          ? "Descartar o aviso do OK exame de " + job.name + "? O exame não foi renovado."
+          : "Descartar o cadastro de " + job.name + "? A foto tirada é apagada.";
+        if (!window.confirm(question)) return;
         try {
           const response = await fetch("/cadastros/" + encodeURIComponent(job.id) + "/descartar", {
             method: "POST",
@@ -220,7 +243,8 @@
           name.textContent = job.name;
           const error = document.createElement("em");
           error.textContent = job.error || "erro sem detalhe";
-          text.append("❌ Cadastro de ", name, " não foi concluído: ", error);
+          const what = job.kind === "renew" ? "❌ OK exame de " : "❌ Cadastro de ";
+          text.append(what, name, " não foi concluído: ", error);
           const actions = document.createElement("span");
           actions.className = "alert-actions";
           const drop = button("Descartar", "btn-secondary");
