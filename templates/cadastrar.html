@@ -161,7 +161,7 @@
       item.className = "queue-item";
       const name = document.createElement("span");
       name.className = "queue-name";
-      name.textContent = job.name;
+      name.textContent = job.kind === "renew" ? job.name + " (OK exame)" : job.name;
       const pool = document.createElement("span");
       pool.className = "queue-pool";
       pool.textContent = job.pool_label;
